@@ -915,6 +915,18 @@ class SofascoreSearcher:
         if await self._dismiss_blocking_overlays() and await self._click_search_button():
             return
 
+        # Some SofaScore locales omit the search control from the header.
+        # The site advertises Ctrl+K as a keyboard shortcut for the same modal.
+        try:
+            await self.client.page.keyboard.press("Control+k")
+            await self.client.page.locator("#search-input").wait_for(
+                state="visible", timeout=3_000
+            )
+            if await self._visible_modal() is not None:
+                return
+        except Exception:
+            pass
+
         raise RuntimeError("Could not open SofaScore search")
 
     async def _click_search_button(self) -> bool:
@@ -1102,6 +1114,7 @@ class SofascoreSearcher:
 
     async def _get_search_input(self):
         candidates = [
+            self.client.page.locator("#search-input"),
             self.client.page.locator('input[placeholder*="Search" i]'),
             self.client.page.locator('input[aria-label*="Search" i]'),
             self.client.page.locator('input[type="search"]'),
@@ -1122,18 +1135,25 @@ class SofascoreSearcher:
         return None
 
     async def _visible_modal(self):
-        modal = self.client.page.locator('[data-testid="modal"]')
-        try:
-            count = await modal.count()
-        except Exception:
-            return None
-        for index in range(count - 1, -1, -1):
-            candidate = modal.nth(index)
+        selectors = (
+            '[role="dialog"]:has(#search-input)',
+            '[aria-modal="true"]:has(#search-input)',
+            '[data-testid="modal"]:has(#search-input)',
+            '[data-testid="modal"]',
+        )
+        for selector in selectors:
+            modal = self.client.page.locator(selector)
             try:
-                if await candidate.is_visible():
-                    return candidate
+                count = await modal.count()
             except Exception:
                 continue
+            for index in range(count - 1, -1, -1):
+                candidate = modal.nth(index)
+                try:
+                    if await candidate.is_visible():
+                        return candidate
+                except Exception:
+                    continue
         return None
 
     async def _read_modal_results(self) -> list[SofascoreSearchResult]:
@@ -1154,7 +1174,18 @@ class SofascoreSearcher:
             link = links.nth(index)
             try:
                 href = await link.get_attribute("href")
-                if not href or not href.startswith(("/", SOFASCORE_BASE_URL)):
+                if not href:
+                    continue
+                parsed_href = urlparse(href)
+                if parsed_href.netloc:
+                    if parsed_href.hostname not in {
+                        "sofascore.com",
+                        "www.sofascore.com",
+                        "sofascore.ro",
+                        "www.sofascore.ro",
+                    }:
+                        continue
+                elif not href.startswith("/"):
                     continue
                 text = " ".join((await link.inner_text()).split())
                 if not text:
@@ -1400,7 +1431,14 @@ class SofascoreClient:
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        await self.close()
+        try:
+            await self.close()
+        except Exception:
+            if exc is None:
+                raise
+            LOGGER.exception(
+                "SofaScore browser cleanup failed while handling an earlier error"
+            )
 
     @property
     def page(self) -> Page:
